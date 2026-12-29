@@ -7,6 +7,19 @@
 use std::path::{Path, PathBuf};
 
 fn main() {
+    #[cfg(all(windows, feature = "export"))]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        for (name, hash) in [
+            ("nvEncodeAPI.h", "4fe4094541ef0f8a13249d97a8692dc5f835a6e9dd42eeadb3e2f7321d54dc7e"),
+            ("dynlink_cuda.h", "2c74cf9b0ace0503ca18d2c43645d6cb1ec0dd7ea7163f7880bba5141586f275"),
+        ] {
+            let url = format!("https://raw.githubusercontent.com/FFmpeg/nv-codec-headers/e844e5b26f46bb77479f063029595293aa8f812d/include/ffnvcodec/{name}");
+            std::fs::copy(fetch::file(&url, hash), out.join(name)).unwrap();
+        }
+        println!("cargo:rerun-if-changed=src/nvenc.cpp");
+        cc::Build::new().cpp(true).include(out).file("src/nvenc.cpp").compile("gx_nvenc");
+    }
     #[cfg(feature = "render")]
     dxc::prepare();
     println!("cargo::rustc-check-cfg=cfg(web_player)");

@@ -532,6 +532,8 @@ fn window(py: Python<'_>, title: String, time: f64, fonts: Vec<String>) -> PyRes
 fn _engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DEFAULT_ENCODER_PRESET", DEFAULT_ENCODER_PRESET)?;
     m.add("DEFAULT_ENCODER_CRF", DEFAULT_ENCODER_CRF)?;
+    #[cfg(all(windows, feature = "export"))]
+    m.add("NVENC_INTEROP", 1)?;
     m.add("TAKE_VERSION", take::VERSION)?;
     #[cfg(feature = "render")]
     {

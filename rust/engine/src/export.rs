@@ -44,6 +44,12 @@ impl Player {
 
     pub(crate) fn push_frames(&mut self, gpu: &mut Gpu, frames: Vec<Frame>, repeat: u32, key: bool, capture: bool) -> Result<(), String> {
         let mut export = self.export.take().ok_or("no export is open")?;
+        #[cfg(windows)]
+        if export.direct.is_some() {
+            let result = self.push_direct(gpu, &mut export, &frames, repeat, capture);
+            self.export = Some(export);
+            return result;
+        }
         let result = (|| {
             // A pixel consumer waits for this frame. Settle older draws before making it,
             // so their overflow retries cannot replace its captured pixels.
@@ -59,6 +65,43 @@ impl Player {
         })();
         self.export = Some(export);
         result
+    }
+
+    /// Reuse one registered surface. Wait for completion before sharing it with
+    /// NVENC. Only a transparency counter or an explicit audit maps host memory.
+    #[cfg(windows)]
+    fn push_direct(&mut self, gpu: &mut Gpu, export: &mut Export, frames: &[Frame], repeat: u32, capture: bool) -> Result<(), String> {
+        let total = export.width.div_ceil(16) * export.height.div_ceil(16);
+        let listed: Vec<_> = (0..total as u32).collect();
+        let mut acquire = export.drawn > 0;
+        loop {
+            let (mut command, _, composited) = self.encode(gpu, frames)?;
+            let direct = export.direct.as_ref().unwrap();
+            let before = acquire.then(|| direct.barrier(&gpu.device, false));
+            let capacity = self.lists.as_ref().filter(|_| composited).map(|l| l.capacity);
+            self.convert(gpu, export, &mut command, &listed, 0, capacity.is_some());
+            let after = direct.barrier(&gpu.device, true);
+            if capture { self.copy_pixels(&mut command); }
+            gpu.queue.submit(before.into_iter().chain([command.finish(), after]));
+            if let Some(capacity) = capacity {
+                export.map(0, 0);
+                export.wait(&gpu.device, 0)?;
+                let appended = count(&export.ring[0].slice(..).get_mapped_range().map_err(|e| e.to_string())?);
+                export.ring[0].unmap();
+                if self.overflowed(gpu, appended, capacity) {
+                    acquire = true;
+                    continue;
+                }
+            } else {
+                gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+            }
+            break;
+        }
+        export.direct.as_mut().unwrap().encode(repeat)?;
+        if capture { self.map_pixels(gpu)?; }
+        export.converted += total;
+        export.drawn += 1;
+        Ok(())
     }
 
     /// Draw a frame into the export and convert only the macroblocks a change can touch — every
@@ -103,7 +146,7 @@ impl Player {
         }
         let columns = export.width.div_ceil(16);
         let list = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("listed"), contents: bytemuck::cast_slice(listed), usage: wgpu::BufferUsages::STORAGE });
-        gpu.queue.write_buffer(&export.grid, 0, bytemuck::cast_slice(&[columns as u32, listed.len() as u32, 0, 0]));
+        gpu.queue.write_buffer(&export.grid, 0, bytemuck::cast_slice(&[columns as u32, listed.len() as u32, export.stride, export.height as u32]));
         let color = &self.targets.as_ref().expect("targets").frame.color;
         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("nv12"),
@@ -120,6 +163,12 @@ impl Player {
             pass.set_pipeline(&export.convert);
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(listed.len() as u32, 1, 1);
+        }
+        if export.stride != 0 {
+            if let Some(lists) = self.lists.as_ref().filter(|_| counted) {
+                command.copy_buffer_to_buffer(&lists.appended, 0, &export.ring[0], 0, Some(COUNT_BYTES));
+            }
+            return;
         }
         let bytes = listed.len() as u64 * 384;
         command.copy_buffer_to_buffer(&export.packed, 0, &export.ring[slot], 0, Some(bytes));
@@ -179,6 +228,9 @@ pub(crate) struct Pending {
 /// handed — the changed macroblocks only — to the encoder's thread, which keeps the picture;
 /// `RING` frames in flight: the GPU draws the next frames while x264 encodes this one.
 pub(crate) struct Export {
+    #[cfg(windows)]
+    direct: Option<crate::nvenc::Direct>,
+    stride: u32,
     worker: Option<encode::Worker>,
     convert: wgpu::ComputePipeline, // RGBA → NV12, the listed macroblocks (`nv12.wgsl`)
     packed: wgpu::Buffer,
@@ -198,9 +250,20 @@ pub(crate) struct Export {
 impl Export {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(gpu: &Gpu, width: u32, height: u32, fps: u32, preset: &str, crf: f32, options: &[(String, String)], path: &str) -> Result<Self, String> {
-        let worker = encode::Worker::new(encode::Encoder::new(width, height, fps, preset, crf, options, path)?, width as usize, height as usize);
+        #[cfg(windows)]
+        let (direct, surface, stride) = if std::env::var("MANIMGX_ENCODER").as_deref() == Ok("nvenc") {
+            if !options.is_empty() { return Err("NVENC cannot honor x264 options".into()); }
+            let (session, buffer) = crate::nvenc::Direct::new(&gpu.device, width, height, fps, path)?;
+            let stride = session.pitch / 4;
+            (Some(session), Some(buffer), stride)
+        } else { (None, None, 0) };
+        #[cfg(not(windows))]
+        let (surface, stride) = (None::<wgpu::Buffer>, 0);
+        let worker = if stride == 0 {
+            Some(encode::Worker::new(encode::Encoder::new(width, height, fps, preset, crf, options, path)?, width as usize, height as usize))
+        } else { None };
         let size = (width.div_ceil(16) * height.div_ceil(16) * 384) as u64;
-        let buffer = |label, usage| gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size + COUNT_BYTES, usage, mapped_at_creation: false });
+        let buffer = |label, usage| gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: if stride == 0 { size + COUNT_BYTES } else { COUNT_BYTES }, usage, mapped_at_creation: false });
         let convert = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("nv12"),
             layout: None, // derived from the shader
@@ -210,10 +273,13 @@ impl Export {
             cache: None,
         });
         Ok(Self {
-            worker: Some(worker),
+            #[cfg(windows)]
+            direct,
+            stride,
+            worker,
             convert,
-            packed: buffer("nv12", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC),
-            ring: (0..RING).map(|_| buffer("nv12 readback", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST)).collect(),
+            packed: surface.unwrap_or_else(|| buffer("nv12", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC)),
+            ring: (0..if stride == 0 { RING } else { 1 }).map(|_| buffer("nv12 readback", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST)).collect(),
             mapped: (0..RING).map(|_| Default::default()).collect(),
             grid: gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("grid"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
             pending: VecDeque::with_capacity(RING),
@@ -230,7 +296,7 @@ impl Export {
     /// Read `slot` back once its frame is converted: its `listed` macroblocks, and the lists'
     /// count after them.
     fn map(&self, slot: usize, listed: usize) {
-        if listed > 0 {
+        if listed > 0 || self.stride != 0 {
             let flag = self.mapped[slot].clone();
             self.ring[slot].slice(..listed as u64 * 384 + COUNT_BYTES).map_async(wgpu::MapMode::Read, move |_| flag.store(true, Ordering::Release));
         }
@@ -248,6 +314,11 @@ impl Export {
     pub(crate) fn finish(mut self, audio: Option<mp4::Audio>) -> Result<(f64, f64, f64, u64), String> {
         let total = self.width.div_ceil(16) * self.height.div_ceil(16);
         let converted = self.converted as f64 / (self.drawn.max(1) * total) as f64;
+        #[cfg(windows)]
+        if let Some(direct) = &mut self.direct {
+            let (bytes, busy) = direct.finish(audio.as_ref())?;
+            return Ok((self.start.elapsed().as_secs_f64(), busy, converted, bytes));
+        }
         let (bytes, x264) = self.worker.take().ok_or("the video is finished")?.join(audio)?;
         Ok((self.start.elapsed().as_secs_f64(), x264, converted, bytes))
     }

@@ -81,7 +81,12 @@ ash = { version = "0.38", optional = true }
 libc = { version = "0.2", optional = true }
 
 # Find the engine's own module, so DXC is loaded beside it rather than searched for on PATH.
+[target.'cfg(windows)'.build-dependencies]
+fetch = { path = "../fetch" }
+cc = "1"
+
 [target.'cfg(windows)'.dependencies]
+ash = { version = "0.38", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]

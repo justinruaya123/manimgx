@@ -16,6 +16,12 @@ The notable changes to ManimGX, release by release. The format follows
 ### Removed
 -->
 
+## Unreleased
+
+### Added
+
+- On Windows with NVIDIA Vulkan, set `MANIMGX_ENCODER=nvenc` to draw lossless, independently seekable H.264 samples into an MP4. This opt-in mode replaces x264 preset and quality settings and needs a compatible driver. It fails if hardware sharing is unavailable.
+
 ## 0.1.1
 
 ### Changed

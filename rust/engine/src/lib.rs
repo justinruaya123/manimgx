@@ -23,6 +23,8 @@ mod mesh;
 mod export;
 #[cfg(feature = "export")]
 mod mp4;
+#[cfg(all(windows, feature = "export"))]
+mod nvenc;
 mod pack;
 #[cfg(feature = "player")]
 mod player;

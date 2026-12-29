@@ -3,7 +3,7 @@
 // BT.601 over limited range, applied to the sRGB bytes (what the encoder is told).
 
 struct Grid {
-    size: vec4<u32>, // macroblocks per row, macroblocks listed, unused, unused
+    size: vec4<u32>, // macroblocks per row, macroblocks listed, pitch in words (zero for packet mode), height
 };
 
 @group(0) @binding(0) var frame: texture_2d<f32>;
@@ -44,6 +44,18 @@ fn cs_macroblocks(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invoca
             sum += a + b;
         }
         pairs |= chroma(sum * 0.25) << (16u * u32(k));
+    }
+    // Write the shared CUDA input surface in place, including partial edge words.
+    let stride = grid.size.z;
+    if (stride != 0u) {
+        let y = u32(origin.y);
+        let x = u32(origin.x) / 4u;
+        if (y < grid.size.w) {
+            packed[y * stride + x] = top;
+            packed[(y + 1u) * stride + x] = bottom;
+            packed[(grid.size.w + y / 2u) * stride + x] = pairs;
+        }
+        return;
     }
     let base = slot * 96u;
     packed[base + local.y * 8u + local.x] = top;
