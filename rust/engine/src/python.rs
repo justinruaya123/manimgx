@@ -92,6 +92,9 @@ impl Player {
         self.add_points(key, vertices).map_err(PyValueError::new_err)
     }
 
+    #[getter]
+    fn recycles_mesh(&self) -> bool { true }
+
     #[pyo3(name = "add_mesh", signature = (key, points, uvs, normals, triangles, outline = 0, block = 0))]
     #[allow(clippy::too_many_arguments)]
     fn py_add_mesh(&mut self, key: u64, points: &[u8], uvs: &[u8], normals: &[u8], triangles: &[u8], outline: u32, block: u32) -> PyResult<()> {
@@ -533,7 +536,7 @@ fn _engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DEFAULT_ENCODER_PRESET", DEFAULT_ENCODER_PRESET)?;
     m.add("DEFAULT_ENCODER_CRF", DEFAULT_ENCODER_CRF)?;
     #[cfg(all(windows, feature = "export"))]
-    m.add("NVENC_INTEROP", 1)?;
+    m.add("NVENC_INTEROP", 2)?;
     m.add("TAKE_VERSION", take::VERSION)?;
     #[cfg(feature = "render")]
     {

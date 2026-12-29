@@ -46,7 +46,7 @@ impl Player {
         let mut export = self.export.take().ok_or("no export is open")?;
         #[cfg(windows)]
         if export.direct.is_some() {
-            let result = self.push_direct(gpu, &mut export, &frames, repeat, capture);
+            let result = self.push_direct(gpu, &mut export, &frames, repeat, key, capture);
             self.export = Some(export);
             return result;
         }
@@ -70,16 +70,16 @@ impl Player {
     /// Reuse one registered surface. Wait for completion before sharing it with
     /// NVENC. Only a transparency counter or an explicit audit maps host memory.
     #[cfg(windows)]
-    fn push_direct(&mut self, gpu: &mut Gpu, export: &mut Export, frames: &[Frame], repeat: u32, capture: bool) -> Result<(), String> {
+    fn push_direct(&mut self, gpu: &mut Gpu, export: &mut Export, frames: &[Frame], repeat: u32, key: bool, capture: bool) -> Result<(), String> {
         let total = export.width.div_ceil(16) * export.height.div_ceil(16);
-        let listed: Vec<_> = (0..total as u32).collect();
+
         let mut acquire = export.drawn > 0;
         loop {
             let (mut command, _, composited) = self.encode(gpu, frames)?;
             let direct = export.direct.as_ref().unwrap();
             let before = acquire.then(|| direct.barrier(&gpu.device, false));
             let capacity = self.lists.as_ref().filter(|_| composited).map(|l| l.capacity);
-            self.convert(gpu, export, &mut command, &listed, 0, capacity.is_some());
+            self.convert(gpu, export, &mut command, &[], 0, capacity.is_some());
             let after = direct.barrier(&gpu.device, true);
             if capture { self.copy_pixels(&mut command); }
             gpu.queue.submit(before.into_iter().chain([command.finish(), after]));
@@ -97,7 +97,7 @@ impl Player {
             }
             break;
         }
-        export.direct.as_mut().unwrap().encode(repeat)?;
+        export.direct.as_mut().unwrap().encode(repeat, key)?;
         if capture { self.map_pixels(gpu)?; }
         export.converted += total;
         export.drawn += 1;
@@ -141,12 +141,16 @@ impl Player {
     /// Convert the listed macroblocks of the drawn frame into the export's `slot`, followed by
     /// the lists' count when `counted`.
     fn convert(&self, gpu: &Gpu, export: &Export, command: &mut wgpu::CommandEncoder, listed: &[u32], slot: usize, counted: bool) {
-        if listed.is_empty() {
-            return;
-        }
         let columns = export.width.div_ceil(16);
-        let list = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("listed"), contents: bytemuck::cast_slice(listed), usage: wgpu::BufferUsages::STORAGE });
-        gpu.queue.write_buffer(&export.grid, 0, bytemuck::cast_slice(&[columns as u32, listed.len() as u32, export.stride, export.height as u32]));
+        let changed;
+        let (list, blocks) = if let Some(all) = &export.full_grid {
+            (all, columns * export.height.div_ceil(16))
+        } else {
+            if listed.is_empty() { return; }
+            changed = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("listed"), contents: bytemuck::cast_slice(listed), usage: wgpu::BufferUsages::STORAGE });
+            (&changed, listed.len())
+        };
+        gpu.queue.write_buffer(&export.grid, 0, bytemuck::cast_slice(&[columns as u32, blocks as u32, export.stride, export.height as u32]));
         let color = &self.targets.as_ref().expect("targets").frame.color;
         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("nv12"),
@@ -162,7 +166,7 @@ impl Player {
             let mut pass = command.begin_compute_pass(&Default::default());
             pass.set_pipeline(&export.convert);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(listed.len() as u32, 1, 1);
+            pass.dispatch_workgroups(blocks as u32, 1, 1);
         }
         if export.stride != 0 {
             if let Some(lists) = self.lists.as_ref().filter(|_| counted) {
@@ -237,6 +241,7 @@ pub(crate) struct Export {
     ring: Vec<wgpu::Buffer>,
     mapped: Vec<Arc<AtomicBool>>,
     grid: wgpu::Buffer,
+    full_grid: Option<wgpu::Buffer>,
     pub(crate) pending: VecDeque<Pending>,
     previous: Option<Frame>,
     grouped: bool, // the previous frame was composited in groups (see `push_into`)
@@ -281,6 +286,13 @@ impl Export {
             packed: surface.unwrap_or_else(|| buffer("nv12", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC)),
             ring: (0..if stride == 0 { RING } else { 1 }).map(|_| buffer("nv12 readback", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST)).collect(),
             mapped: (0..RING).map(|_| Default::default()).collect(),
+            // Direct mode always converts the full surface. Upload the map once.
+            full_grid: (stride != 0).then(|| {
+                let all: Vec<_> = (0..width.div_ceil(16) * height.div_ceil(16)).collect();
+                gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("all blocks"), contents: bytemuck::cast_slice(&all), usage: wgpu::BufferUsages::STORAGE,
+                })
+            }),
             grid: gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("grid"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
             pending: VecDeque::with_capacity(RING),
             previous: None,

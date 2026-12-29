@@ -243,6 +243,8 @@ pub(crate) struct Store {
     rows: Vec<[f32; 4]>,
     shapes: Keyed<Shape>,
     brushes: Keyed<Brush>,
+    spare_mesh: Option<Shape>,
+    spare_rows: Option<Brush>,
     dead: usize, // bytes of evicted shapes still in the arrays
     generation: u64,
     dirty: Vec<(usize, Range<usize>)>, // (array, bytes) written in place since the GPU looked
@@ -396,7 +398,6 @@ impl Store {
 
     /// The bytes a shape holds in the arrays: a path's curves (with their room), a point cloud's or
     /// mesh's vertices and index codes.
-    #[cfg(any(feature = "python", feature = "player"))]
     fn held(s: &Shape) -> usize {
         s.count as usize * VERTEX_BYTES + (s.raster.fill.len() + s.raster.stroke.len()) * 4 + s.curves.room as usize * CURVE_BYTES + s.curves.subpaths as usize * 16
     }
@@ -407,9 +408,13 @@ impl Store {
         for key in keys {
             if let Some(s) = self.shapes.remove(key) {
                 self.dead += Self::held(&s);
+                if s.kind == Kind::Mesh && s.raster.stroke.is_empty() {
+                    self.spare_mesh = Some(s);
+                }
             }
             if let Some(b) = self.brushes.remove(key) {
                 self.dead += b.count as usize * 16;
+                self.spare_rows = Some(b);
             }
         }
     }
@@ -531,6 +536,27 @@ impl Store {
     /// are the faces' own, face after face.
     #[allow(clippy::too_many_arguments)]
     fn add_mesh(&mut self, key: u64, vertices: &[[f32; 4]], extras: &[[f32; 4]], triangles: &[u32], outline: u32, block: u32) {
+        // Only recycle evicted, unoutlined meshes. Live keys and pinned views never alias.
+        if outline <= 2 && self.spare_mesh.as_ref().is_some_and(|s| s.count as usize == vertices.len() && s.raster.fill.len() == triangles.len()) {
+            let s = self.spare_mesh.take().unwrap();
+            self.dead -= Self::held(&s);
+            let start = s.base as usize;
+            let end = start + vertices.len();
+            self.vertices[start..end].copy_from_slice(vertices);
+            self.extras[start..end].copy_from_slice(extras);
+            self.dirty.push((0, start * 16..end * 16));
+            self.dirty.push((4, start * 16..end * 16));
+            let fill = s.raster.fill.start as usize..s.raster.fill.end as usize;
+            let old = &mut self.indices[fill.clone()];
+            if old.iter().zip(triangles).any(|(&i, &j)| i != j + s.base) {
+                for (dst, src) in old.iter_mut().zip(triangles) {
+                    *dst = src + s.base;
+                }
+                self.dirty.push((2, fill.start * 4..fill.end * 4));
+            }
+            self.add_raster(key, Kind::Mesh, vertices, s.base, s.raster);
+            return;
+        }
         let base = self.push_vertices(vertices, Some(extras));
         let start = self.indices.len() as u32;
         self.indices.extend(triangles.iter().map(|&i| i + base));
@@ -558,8 +584,18 @@ impl Store {
     }
 
     fn add_rows(&mut self, key: u64, rows: &[[f32; 4]]) {
-        let offset = self.rows.len() as u32;
-        self.rows.extend_from_slice(rows);
+        let offset = if self.spare_rows.as_ref().is_some_and(|b| b.count as usize == rows.len()) {
+            let start = self.spare_rows.take().unwrap().offset as usize;
+            let end = start + rows.len();
+            self.dead -= rows.len() * 16;
+            self.rows[start..end].copy_from_slice(rows);
+            self.dirty.push((3, start * 16..end * 16));
+            start as u32
+        } else {
+            let start = self.rows.len() as u32;
+            self.rows.extend_from_slice(rows);
+            start
+        };
         self.brushes.insert(key, Brush { offset, count: rows.len() as u32, see_through: rows.iter().any(|r| r[3] < 1.0) });
     }
 }
@@ -2809,6 +2845,30 @@ mod buffer_contract {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reuse_only_evicted_mesh_ranges() {
+        let mut store = Store::default();
+        let v = [[1.0; 4]; 3];
+        store.add_points(1, &v);
+        store.add_mesh(2, &v, &v, &[0, 1, 2], 0, 0);
+        store.add_rows(3, &v);
+        let size = store.bytes();
+        store.evict(&[2, 3]);
+        let changed = [[2.0; 4]; 3];
+        store.add_mesh(4, &changed, &v, &[0, 1, 2], 0, 0);
+        store.add_rows(5, &changed);
+        assert_eq!(store.bytes(), size);
+        assert_eq!(store.dead, 0);
+        assert_eq!(&store.vertices[..3], &v);
+        assert_eq!(&store.vertices[3..], &changed);
+        assert_eq!(&store.rows, &changed);
+        assert_eq!(store.dirty, [(0, 48..96), (4, 48..96), (3, 0..48)]);
+        store.evict(&[4]);
+        store.add_mesh(6, &v, &changed, &[0, 2, 1], 0, 0);
+        assert_eq!(&store.indices[18..], &[3, 5, 4]);
+        assert_eq!(store.dirty.last(), Some(&(2, 72..84)));
     }
 
     #[test]

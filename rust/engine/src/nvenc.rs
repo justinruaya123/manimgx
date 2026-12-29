@@ -22,6 +22,7 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn gx_encode(
         session: *mut c_void,
+        key: bool,
         data: *mut *const u8,
         size: *mut u32,
         error: *mut i8,
@@ -211,14 +212,15 @@ impl Direct {
         command.finish()
     }
 
-    pub fn encode(&mut self, repeat: u32) -> Result<(), String> {
+    pub fn encode(&mut self, repeat: u32, key: bool) -> Result<(), String> {
+        let key = key || self.pts == 0;
         let start = Instant::now();
         let mut data = std::ptr::null();
         let mut size = 0;
         let mut error = [0; 256];
         // Locked compressed output is valid until the next gx_encode or gx_close.
         let annex = unsafe {
-            if !gx_encode(self.session, &mut data, &mut size, error.as_mut_ptr()) {
+            if !gx_encode(self.session, key, &mut data, &mut size, error.as_mut_ptr()) {
                 return Err(format!(
                     "NVENC: {}",
                     CStr::from_ptr(error.as_ptr()).to_string_lossy()
@@ -247,7 +249,7 @@ impl Direct {
             sample.extend((nal.len() as u32).to_be_bytes());
             sample.extend(nal);
         }
-        if sample.is_empty() || !idr {
+        if sample.is_empty() || (key && !idr) {
             return Err("missing NVENC picture or IDR".into());
         }
         if self.movie.is_none() {

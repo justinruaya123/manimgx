@@ -116,6 +116,8 @@ struct Session {
         CHECK(api.nvEncGetEncodePresetConfigEx(encoder, init.encodeGUID, init.presetGUID, init.tuningInfo, &preset));
         auto &cfg = preset.presetCfg;
         cfg.frameIntervalP = 1;
+        // Bound the decode window for reverse playback. Sections also force an IDR.
+        cfg.gopLength = cfg.encodeCodecConfig.h264Config.idrPeriod = 12;
         cfg.rcParams.enableLookahead = 0;
         cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
         cfg.rcParams.constQP = {};
@@ -151,7 +153,7 @@ extern "C" void *gx_open(const void *uuid, HANDLE handle, uint64_t size, unsigne
     return s;
 }
 
-extern "C" bool gx_encode(Session *s, const void **data, unsigned *size, char *error) {
+extern "C" bool gx_encode(Session *s, bool key, const void **data, unsigned *size, char *error) {
     Session::Current guard(*s);
     CHECK(!guard.ok);
     if (s->locked) {
@@ -172,8 +174,8 @@ extern "C" bool gx_encode(Session *s, const void **data, unsigned *size, char *e
     picture.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
     picture.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
     picture.outputBitstream = s->output;
-    // Every sample can start an independent section or be muxed in reverse.
-    picture.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+    // Each section starts an independently playable group.
+    if (key) picture.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
     CHECK(s->api.nvEncEncodePicture(s->encoder, &picture));
     NV_ENC_LOCK_BITSTREAM lock{};
     lock.version = NV_ENC_LOCK_BITSTREAM_VER;
